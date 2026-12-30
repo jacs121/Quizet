@@ -2509,35 +2509,69 @@ async function openFirstWorkingBroker() {
   throw new Error('None of the public relay servers could be reached. Check your internet connection or firewall.');
 }
 
-/* "same Wi-Fi" = same public IPv4 address */
-function jsonpIp() {
+/* "Same Wi-Fi" is judged by public address. Two signals, either one is enough:
+   the public IPv4, and (where the network has IPv6) the first half of the IPv6
+   address, which devices on one network share even if their IPv4 differs. */
+function jsonpIp(host) {
   return new Promise((ok, no) => {
     const name = 'qtip_' + rid(6), s = document.createElement('script');
     const done = () => { delete window[name]; s.remove(); clearTimeout(timer); };
     const timer = setTimeout(() => { done(); no(new Error('timeout')); }, 6000);
     window[name] = d => { done(); ok(d.ip); };
     s.onerror = () => { done(); no(new Error('blocked')); };
-    s.src = `https://api.ipify.org?format=jsonp&callback=${name}`;
+    s.src = `https://${host}?format=jsonp&callback=${name}`;
     document.head.appendChild(s);
   });
 }
-let lanKeyCache = null;
-async function lanKey() {
-  if (lanKeyCache) return lanKeyCache;
-  let ip = window.QUITET_FAKE_IP;
-  if (!ip) {
-    try {
-      const ctl = new AbortController(); setTimeout(() => ctl.abort(), 6000);
-      ip = (await (await fetch('https://api.ipify.org?format=json', { signal: ctl.signal })).json()).ip;
-    } catch { ip = await jsonpIp(); }
-  }
-  /* hashed so the raw address is never published (FNV-1a, two seeds) */
-  const fnv = seed => {
+async function askIp(host) {
+  try {
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 6000);
+    return (await (await fetch(`https://${host}?format=json`, { signal: ctl.signal })).json()).ip;
+  } catch { return jsonpIp(host); }
+}
+function prefix64(ip) {
+  const [head, tail] = ip.split('::');
+  const a = head ? head.split(':') : [], b = tail ? tail.split(':') : [];
+  const full = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b];
+  return full.slice(0, 4).map(x => parseInt(x, 16).toString(16)).join(':');
+}
+/* hashed so the raw address is never published (FNV-1a, two seeds) */
+function hashNet(text) {
+  return [2166136261, 84696351].map(seed => {
     let h = seed >>> 0;
-    for (const c of 'quitet|' + ip) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+    for (const c of 'quitet|' + text) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
     return h.toString(16).padStart(8, '0');
-  };
-  return (lanKeyCache = fnv(2166136261) + fnv(84696351));
+  }).join('');
+}
+let lanCache = null;
+/* [{type, key, code}] ; code is a short form people can compare between screens */
+async function lanKeys() {
+  if (lanCache && Date.now() - lanCache.at < 60000) return lanCache.keys;
+  const fake = window.QUITET_FAKE_IP;
+  const [r4, r6] = await Promise.allSettled(fake
+    ? [fake, window.QUITET_FAKE_IP6 || fake].map(x => Promise.resolve(x))
+    : [askIp('api.ipify.org'), askIp('api64.ipify.org')]);
+  const keys = [];
+  const add = (type, text) => { const key = hashNet(text); keys.push({ type, key, code: key.slice(0, 4).toUpperCase() }); };
+  if (r4.status === 'fulfilled' && !String(r4.value).includes(':')) add('v4', r4.value);
+  if (r6.status === 'fulfilled' && String(r6.value).includes(':')) add('v6', prefix64(r6.value));
+  if (!keys.length) throw new Error('could not read the public address');
+  lanCache = { at: Date.now(), keys };
+  return keys;
+}
+const netCode = keys => keys.map(k => k.code).join(' / ');
+
+/* a timer that browsers do not slow down when the host's tab is in the background */
+function steadyInterval(fn, ms) {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ms})`], { type: 'text/javascript' }));
+    const w = new Worker(url);
+    w.onmessage = fn;
+    return () => { w.terminate(); URL.revokeObjectURL(url); };
+  } catch {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
 }
 
 /* ---------- templates, validation and scoring ---------- */
@@ -2679,9 +2713,9 @@ function createHost(link, G, hooks) {
   const byId = id => G.players.find(p => p.id === id);
   const present = () => G.players.filter(p => !p.left);
   const online = () => present().filter(p => p.online);
-  let stopped = false, lastBeat = 0, lastLan = 0, dirty = true, lanTopic = null;
+  let stopped = false, lastBeat = 0, lastLan = 0, dirty = true, lanTopics = [];
 
-  if (G.kind === 'wifi') lanKey().then(k => lanTopic = `${ROOT}/lan/${k}/${G.pin}`).catch(() => hooks.notice('Could not read your public IP, so the room is not listed. Share the PIN instead.'));
+  if (G.kind === 'wifi') lanKeys().then(keys => { lanTopics = keys.map(k => `${ROOT}/lan/${k.key}/${G.pin}`); hooks.network(netCode(keys)); }).catch(() => hooks.notice('Could not read your public IP, so the room is not listed. Share the PIN instead.'));
 
   /* ----- outgoing ----- */
   function to(pid, msg) {
@@ -2866,9 +2900,10 @@ function createHost(link, G, hooks) {
     }
     if (G.xfer?.sent) return;
     if (dirty || t - lastBeat > 2500) broadcast();
-    if (lanTopic && G.phase === 'lobby' && t - lastLan > 2500) {
+    if (lanTopics.length && G.phase === 'lobby' && t - lastLan > 2500) {
       lastLan = t;
-      link.pub(lanTopic, { pin: G.pin, host: nameOf(G.hostId), n: present().length, max: G.settings.maxPlayers });
+      const card = { pin: G.pin, host: nameOf(G.hostId), n: present().length, max: G.settings.maxPlayers };
+      lanTopics.forEach(topic => link.pub(topic, card));
     }
   }
 
@@ -2930,11 +2965,11 @@ function createHost(link, G, hooks) {
 
   link.onMessage((topic, m) => { if (topic === topicIn) handle(m); });
   link.sub(topicIn);
-  const timer = setInterval(tick, 300);
+  const stopTicking = steadyInterval(tick, 300);
 
   return {
     G, handle,
-    stop() { stopped = true; clearInterval(timer); link.unsub(topicIn); },
+    stop() { stopped = true; stopTicking(); link.unsub(topicIn); },
     settings(s) {
       if (G.phase !== 'lobby') return;
       G.settings = cleanSettings(s, G.settings);
@@ -3059,7 +3094,7 @@ actions.selftest = async b => {
     catch (e) { p.textContent = `✘ ${BROKERS[i].name}: failed (${e.message})`; }
   }
   const p = line('Wi-Fi lookup: testing…');
-  try { await lanKey(); p.textContent = '✔ Wi-Fi lookup: works'; } catch { p.textContent = '✘ Wi-Fi lookup: failed (an ad blocker may block api.ipify.org)'; }
+  try { p.textContent = `✔ Wi-Fi lookup: works (network code ${netCode(await lanKeys())})`; } catch { p.textContent = '✘ Wi-Fi lookup: failed (an ad blocker may block api.ipify.org)'; }
   b.disabled = false;
 };
 
@@ -3123,17 +3158,20 @@ function connectScreen(tab, pin) {
 actions.tab = b => connectScreen(b.dataset.tab, '');
 async function browseLan() {
   const mine = lan = { rooms: new Map(), links: [], pick: null, timer: 0 };
-  let key;
-  try { key = await lanKey(); }
+  let keys;
+  try { keys = await lanKeys(); }
   catch { if (lan === mine) $('#lan').innerHTML = '<p>Could not check your network (an ad blocker may block api.ipify.org). Use the PIN tab.</p>'; return; }
   const started = Date.now();
   const draw = () => {
     const box = $('#lan');
     if (lan !== mine || !box) return;
     for (const [pin, r] of mine.rooms) if (Date.now() - r.at > 8000) mine.rooms.delete(pin);
-    box.innerHTML = [...mine.rooms.values()].map(r =>
+    const html = ([...mine.rooms.values()].map(r =>
       `<button class="choice ${mine.pick === r.pin ? 'on' : ''}" data-act="pickRoom" data-pin="${esc(r.pin)}"><b>${esc(r.host)}'s room</b><span>${r.n}/${r.max} players · ${esc(r.pin)}</span></button>`).join('')
-      || `<p class="muted">${Date.now() - started > 6000 ? 'No rooms found yet. Both devices need the same Wi-Fi (and no VPN).' : 'Looking around your network…'}</p>`;
+      || `<p class="muted">${Date.now() - started > 6000 ? 'No rooms found yet. Both devices need the same Wi-Fi (and no VPN).' : 'Looking around your network…'}</p>`
+      ) + `<p class="muted">Your network code: <b>${esc(netCode(keys))}</b>. The host's lobby shows one too, and at least one part must match.</p>`;
+    /* only touch the list when it changed, or a tap can land on a button being replaced */
+    if (html !== mine.html) box.innerHTML = mine.html = html;
   };
   mine.draw = draw;
   mine.timer = setInterval(draw, 1500);
@@ -3149,7 +3187,7 @@ async function browseLan() {
         mine.rooms.set(pin, { pin, host: str(m.host, 16), n: +m.n || 0, max: +m.max || 0, at: Date.now() });
         if (fresh) draw();
       });
-      await link.sub(`${ROOT}/lan/${key}/+`);
+      for (const k of keys) await link.sub(`${ROOT}/lan/${k.key}/+`);
     } catch {}
   });
 }
@@ -3193,6 +3231,7 @@ function startHosting(G) {
   R.host = createHost(R.link, G, {
     deliver: m => receive(m),
     notice: toast,
+    network: code => { if (R) { R.net = code; const el = document.getElementById('netcode'); if (el) el.textContent = `Network code: ${code}`; } },
     save: g => store.set('room', { pin: g.pin, G: g, packed: packTimes(g), at: Date.now() }),
     reclaim: () => toast('Hosting stayed with you: the other player did not answer.'),
   });
@@ -3320,6 +3359,7 @@ function lobbyScreen() {
     <div class="card center">
       <p class="muted">${s.kind === 'wifi' ? '📶 Wi-Fi room. Friends on this network will see it under "Wi-Fi rooms". PIN:' : '🌍 Public room PIN:'}</p>
       <div class="bigpin">${esc(s.pin)}</div>
+      ${s.kind === 'wifi' && isHost() ? `<p class="muted" id="netcode">${R.net ? `Network code: ${esc(R.net)}` : 'Reading your network…'}</p>` : ''}
       <div id="qr"></div>
       ${location.protocol === 'file:'
         ? '<p class="warn">You opened this as a local file, so the QR code cannot work on other devices. Put the page on a web host (see notes) or share the PIN.</p>'
