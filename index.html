@@ -102,6 +102,7 @@ mark{background:var(--hi);padding:0 4px}
 #lost{position:fixed;top:0;left:0;right:0;background:var(--red);color:#fff;text-align:center;padding:8px;z-index:15}
 #lost button{color:#fff}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01s!important;animation-delay:0s!important;transition:none!important}}
+.diag{white-space:pre-line;font-size:17px;overflow-wrap:anywhere}
 
 </style>
 </head>
@@ -2574,6 +2575,47 @@ function steadyInterval(fn, ms) {
   }
 }
 
+/* Second "same Wi-Fi" check that ignores public addresses: try a direct WebRTC link
+   with no outside helper servers, which normally only succeeds on one local network.
+   The relay just passes the two descriptions along. */
+const WIFI_TOPIC = `${ROOT}/wifi`;
+const canProbe = () => typeof RTCPeerConnection === 'function';
+function gathered(pc) {
+  return new Promise(ok => {
+    if (pc.iceGatheringState === 'complete') return ok();
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && ok();
+    setTimeout(ok, 2000);
+  });
+}
+async function answerProbe(sdp) {
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  setTimeout(() => pc.close(), 15000);
+  await pc.setRemoteDescription({ type: 'offer', sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await gathered(pc);
+  return pc.localDescription.sdp;
+}
+async function probeRoom(link, pin, id) {
+  if (!canProbe()) return false;
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  const channel = pc.createDataChannel('lan');
+  const reply = `${ROOT}/r/${pin}/p/${id}`;
+  let timer;
+  const opened = new Promise(ok => { channel.onopen = () => ok(true); timer = setTimeout(() => ok(false), 9000); });
+  try {
+    link.onMessage((topic, m) => {
+      if (topic === reply && m.t === 'probeReply' && pc.signalingState === 'have-local-offer')
+        pc.setRemoteDescription({ type: 'answer', sdp: String(m.sdp) }).catch(() => {});
+    });
+    await link.sub(reply);
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    link.pub(`${ROOT}/r/${pin}/h`, { t: 'probe', id, sdp: pc.localDescription.sdp });
+    return await opened;
+  } catch { return false; }
+  finally { clearTimeout(timer); pc.close(); }
+}
+
 /* ---------- templates, validation and scoring ---------- */
 const TEMPLATES = {
   image: { name: 'Image pointer', icon: '🎯', hint: 'e.g. Where is the best place to hide?' },
@@ -2713,9 +2755,9 @@ function createHost(link, G, hooks) {
   const byId = id => G.players.find(p => p.id === id);
   const present = () => G.players.filter(p => !p.left);
   const online = () => present().filter(p => p.online);
-  let stopped = false, lastBeat = 0, lastLan = 0, dirty = true, lanTopics = [];
+  let stopped = false, lastBeat = 0, lastLan = 0, dirty = true, nets = [], probes = 0;
 
-  if (G.kind === 'wifi') lanKeys().then(keys => { lanTopics = keys.map(k => `${ROOT}/lan/${k.key}/${G.pin}`); hooks.network(netCode(keys)); }).catch(() => hooks.notice('Could not read your public IP, so the room is not listed. Share the PIN instead.'));
+  if (G.kind === 'wifi') lanKeys().then(keys => { nets = keys.map(k => k.key); hooks.network(netCode(keys)); }).catch(() => hooks.network('unavailable'));
 
   /* ----- outgoing ----- */
   function to(pid, msg) {
@@ -2900,10 +2942,9 @@ function createHost(link, G, hooks) {
     }
     if (G.xfer?.sent) return;
     if (dirty || t - lastBeat > 2500) broadcast();
-    if (lanTopics.length && G.phase === 'lobby' && t - lastLan > 2500) {
+    if (G.kind === 'wifi' && G.phase === 'lobby' && t - lastLan > 2500) {
       lastLan = t;
-      const card = { pin: G.pin, host: nameOf(G.hostId), n: present().length, max: G.settings.maxPlayers };
-      lanTopics.forEach(topic => link.pub(topic, card));
+      link.pub(WIFI_TOPIC, { pin: G.pin, host: nameOf(G.hostId), n: present().length, max: G.settings.maxPlayers, nets });
     }
   }
 
@@ -2912,6 +2953,12 @@ function createHost(link, G, hooks) {
     if (stopped || G.xfer?.sent) return;
     const id = typeof m.id === 'string' && /^[A-Z0-9]{8,20}$/.test(m.id) ? m.id : null;
     if (!id) return;
+    if (m.t === 'probe') {
+      if (G.kind !== 'wifi' || G.phase !== 'lobby' || !canProbe() || probes >= 20) return;
+      probes++; setTimeout(() => probes--, 15000);
+      answerProbe(String(m.sdp)).then(sdp => to(id, { t: 'probeReply', sdp })).catch(() => {});
+      return;
+    }
     let p = byId(id);
     if (m.t === 'join') {
       const name = str(m.name, 16) || 'Player';
@@ -3075,7 +3122,7 @@ function home() {
   screen('home', `${logo()}
     <p class="sub">write a sneaky question. answer everyone else's. get graded.</p>
     <div class="card stack center">
-      ${saved ? `<button class="btn yellow" data-act="resume">↩ Back to room ${esc(saved.pin)}</button>` : ''}
+      ${saved ? `<button class="btn yellow" data-act="resume">↩ Back to your ${saved.wifi ? 'Wi-Fi room' : `room ${esc(saved.pin)}`}</button>` : ''}
       <button class="btn big" data-act="goCreate">✏️ Create a lobby</button>
       <button class="btn big blue" data-act="goConnect">🔌 Connect to lobby</button>
     </div>
@@ -3121,7 +3168,7 @@ actions.make = async b => {
   try {
     const link = await openFirstWorkingBroker();
     const G = freshGame(makePin(link.index), kind, me.id);
-    enterRoom(link, G.pin);
+    enterRoom(link, G.pin, kind === 'wifi');
     startHosting(G);
     R.host.handle({ t: 'join', id: me.id, name: me.name });
   } catch (e) {
@@ -3148,7 +3195,7 @@ function connectScreen(tab, pin) {
       </div>
       ${tab === 'pin'
         ? `<label>Room PIN<input id="pin" class="pin" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(pin)}"></label>`
-        : `<div id="lan"><p class="muted">Looking around your network…</p></div>`}
+        : `<div id="lan"><p class="muted">Looking around your network…</p></div><details><summary>Not seeing your room?</summary><p id="diag" class="diag"></p></details>`}
       ${nameField()}
       <button class="btn big blue" data-act="connect">Connect</button>
       <button class="link" data-act="home">← back</button>
@@ -3157,37 +3204,61 @@ function connectScreen(tab, pin) {
 }
 actions.tab = b => connectScreen(b.dataset.tab, '');
 async function browseLan() {
-  const mine = lan = { rooms: new Map(), links: [], pick: null, timer: 0 };
-  let keys;
-  try { keys = await lanKeys(); }
-  catch { if (lan === mine) $('#lan').innerHTML = '<p>Could not check your network (an ad blocker may block api.ipify.org). Use the PIN tab.</p>'; return; }
+  const mine = lan = { rooms: new Map(), links: [], pick: null, timer: 0, keys: null };
   const started = Date.now();
+  const near = () => [...mine.rooms.values()].filter(r => r.near);
   const draw = () => {
     const box = $('#lan');
     if (lan !== mine || !box) return;
     for (const [pin, r] of mine.rooms) if (Date.now() - r.at > 8000) mine.rooms.delete(pin);
-    const html = ([...mine.rooms.values()].map(r =>
-      `<button class="choice ${mine.pick === r.pin ? 'on' : ''}" data-act="pickRoom" data-pin="${esc(r.pin)}"><b>${esc(r.host)}'s room</b><span>${r.n}/${r.max} players · ${esc(r.pin)}</span></button>`).join('')
-      || `<p class="muted">${Date.now() - started > 6000 ? 'No rooms found yet. Both devices need the same Wi-Fi (and no VPN).' : 'Looking around your network…'}</p>`
-      ) + `<p class="muted">Your network code: <b>${esc(netCode(keys))}</b>. The host's lobby shows one too, and at least one part must match.</p>`;
+    const html = near().map(r =>
+      `<button class="choice ${mine.pick === r.pin ? 'on' : ''}" data-act="pickRoom" data-pin="${esc(r.pin)}"><b>${esc(r.host)}'s room</b><span>${r.n}/${r.max} players</span></button>`).join('')
+      || `<p class="muted">${Date.now() - started > 12000 ? 'No rooms found yet. Both devices need the same Wi-Fi (and no VPN). The host should keep the game on screen.' : 'Looking around your network…'}</p>`;
     /* only touch the list when it changed, or a tap can land on a button being replaced */
     if (html !== mine.html) box.innerHTML = mine.html = html;
+    const rooms = [...mine.rooms.values()];
+    $('#diag').textContent = [
+      `Relays connected: ${mine.links.map(l => BROKERS[l.index].name).join(', ') || 'none yet'}`,
+      `Your network code: ${mine.keys === null ? 'reading…' : netCode(mine.keys) || 'unavailable'}`,
+      `Wi-Fi rooms heard: ${rooms.length}, on your network: ${near().length}`,
+      ...rooms.map(r => `${r.host}: code ${r.codes || 'none'}, address match ${r.same ? 'yes' : 'no'}, direct link ${r.probe}`),
+    ].join('\n');
   };
   mine.draw = draw;
-  mine.timer = setInterval(draw, 1500);
+  mine.timer = setInterval(draw, 1000);
+
+  const match = r => {
+    r.same = !!mine.keys?.some(k => r.nets.includes(k.key));
+    if (r.same) r.near = true;
+  };
+  const probe = async (link, r) => {
+    if (r.near || r.busy || r.tries >= 3 || [...mine.rooms.values()].filter(x => x.busy).length >= 6) return;
+    r.busy = true; r.tries++; r.probe = 'checking';
+    const ok = await probeRoom(link, r.pin, me.id);
+    r.busy = false; r.probe = ok ? 'yes' : 'no';
+    if (ok) r.near = true;
+    draw();
+  };
+  lanKeys().catch(() => []).then(keys => { mine.keys = keys; mine.rooms.forEach(match); draw(); });
+
   BROKERS.forEach(async (_, i) => {
     try {
       const link = await openBroker(i);
       if (lan !== mine) return link.close();
       mine.links.push(link);
-      link.onMessage((t, m) => {
+      link.onMessage((topic, m) => {
         const pin = String(m.pin || '');
-        if (!/^[A-Z0-9]{5}$/.test(pin)) return;
-        const fresh = !mine.rooms.has(pin);
-        mine.rooms.set(pin, { pin, host: str(m.host, 16), n: +m.n || 0, max: +m.max || 0, at: Date.now() });
-        if (fresh) draw();
+        if (lan !== mine || topic !== WIFI_TOPIC || !/^[A-Z0-9]{5}$/.test(pin)) return;
+        const r = mine.rooms.get(pin) || { pin, near: false, busy: false, tries: 0, probe: canProbe() ? 'not tried' : 'not supported' };
+        const nets = Array.isArray(m.nets) ? m.nets.slice(0, 4).map(String) : [];
+        Object.assign(r, { host: str(m.host, 16), n: +m.n || 0, max: +m.max || 0, at: Date.now(), nets, codes: nets.map(k => k.slice(0, 4).toUpperCase()).join(' / ') });
+        mine.rooms.set(pin, r);
+        match(r);
+        /* give the quicker address check a moment before trying the direct link */
+        if (!r.near && (mine.keys !== null || Date.now() - started > 3000)) probe(link, r);
+        draw();
       });
-      for (const k of keys) await link.sub(`${ROOT}/lan/${k.key}/+`);
+      await link.sub(WIFI_TOPIC);
     } catch {}
   });
 }
@@ -3198,15 +3269,15 @@ actions.connect = async b => {
   if (!pin || !/^[A-HJ-NP-Z2-9]{5}$/.test(pin)) return toast($('#pin') ? 'The PIN is 5 letters and numbers' : 'Pick a room from the list');
   if (!takeName()) return;
   b.disabled = true; b.textContent = 'Connecting…';
-  try { await join(pin); }
-  catch { toast('Could not reach the relay server for that PIN.'); b.disabled = false; b.textContent = 'Connect'; }
+  try { await join(pin, !$('#pin')); }
+  catch { toast('Could not reach the relay server for that room.'); b.disabled = false; b.textContent = 'Connect'; }
 };
 
 /* ----- room plumbing ----- */
-function enterRoom(link, pin) {
+function enterRoom(link, pin, wifi = false) {
   stopLan();
-  R = { link, pin, host: null, s: null, you: {}, epoch: 0, seq: 0, rev: -1, exam: null, heard: Date.now(), since: Date.now(), pending: null, endAt: null, timer: 0 };
-  store.set('room', { pin });
+  R = { link, pin, wifi, host: null, s: null, you: {}, epoch: 0, seq: 0, rev: -1, exam: null, heard: Date.now(), since: Date.now(), pending: null, endAt: null, timer: 0 };
+  store.set('room', { pin, wifi });
   link.onMessage((topic, m) => {
     if (!R || R.link !== link) return;
     if (topic === `${ROOT}/r/${pin}/p/${me.id}`) receive(m);
@@ -3215,11 +3286,11 @@ function enterRoom(link, pin) {
   R.timer = setInterval(clientTick, 500);
   return Promise.all([link.sub(`${ROOT}/r/${pin}/p/${me.id}`), link.sub(`${ROOT}/r/${pin}/all`)]);
 }
-async function join(pin) {
+async function join(pin, wifi = false) {
   const link = await openBroker(brokerOfPin(pin));
-  await enterRoom(link, pin);
+  await enterRoom(link, pin, wifi);
   screenKey = '';
-  screen('joining', `${logo(true)}<div class="card center"><p>Knocking on room <b>${esc(pin)}</b>…</p><button class="link" data-act="leave">cancel</button></div>`);
+  screen('joining', `${logo(true)}<div class="card center"><p>Knocking on ${wifi ? 'the room' : `room <b>${esc(pin)}</b>`}…</p><button class="link" data-act="leave">cancel</button></div>`);
   send({ t: 'join', name: me.name });
 }
 function send(msg) {
@@ -3232,7 +3303,7 @@ function startHosting(G) {
     deliver: m => receive(m),
     notice: toast,
     network: code => { if (R) { R.net = code; const el = document.getElementById('netcode'); if (el) el.textContent = `Network code: ${code}`; } },
-    save: g => store.set('room', { pin: g.pin, G: g, packed: packTimes(g), at: Date.now() }),
+    save: g => store.set('room', { pin: g.pin, wifi: g.kind === 'wifi', G: g, packed: packTimes(g), at: Date.now() }),
     reclaim: () => toast('Hosting stayed with you: the other player did not answer.'),
   });
 }
@@ -3255,12 +3326,12 @@ actions.resume = async () => {
   try {
     if (saved.G) {
       const link = await openBroker(brokerOfPin(saved.pin));
-      await enterRoom(link, saved.pin);
+      await enterRoom(link, saved.pin, saved.wifi);
       const G = saved.G;
       unpackTimes(G, saved.packed);
       G.epoch++; G.xfer = null;
       startHosting(G);
-    } else await join(saved.pin);
+    } else await join(saved.pin, saved.wifi);
   } catch { toast('Could not reconnect.'); }
 };
 
@@ -3282,9 +3353,9 @@ function receive(m) {
   if (m.t === 'reject') return leaveTo(m.reason);
   if (m.t === 'adopt') {
     if (R.host || !/^[A-Z0-9]{8,20}$/.test(m.pid)) return;
-    const pin = R.pin;
+    const pin = R.pin, wifi = R.wifi;
     me.id = m.pid; store.set('id', me.id);
-    leaveCleanup(); join(pin);
+    leaveCleanup(); join(pin, wifi);
     return;
   }
   if (m.t === 'exam') { R.exam = m; R.rev = m.rev; render(); return; }
@@ -3297,9 +3368,10 @@ function receive(m) {
     return;
   }
   if (m.t !== 's') return;
+  R.wifi = m.s.kind === 'wifi';
   if (m.epoch < R.epoch || (m.epoch === R.epoch && m.seq <= R.seq)) return;
   if (R.host && m.epoch > R.host.G.epoch && m.s.hostId !== me.id) { /* hand-over confirmed */
-    R.host.stop(); R.host = null; store.set('room', { pin: R.pin }); toast('Host passed on.');
+    R.host.stop(); R.host = null; store.set('room', { pin: R.pin, wifi: R.wifi }); toast('Host passed on.');
   }
   R.epoch = m.epoch; R.seq = m.seq; R.s = m.s; R.you = m.you || {}; R.heard = Date.now();
   if ((m.s.phase === 'exam' || m.s.phase === 'final') && R.rev !== m.rev) send({ t: 'need' });
@@ -3316,7 +3388,7 @@ function clientTick() {
   const now = Date.now();
   if (!R.host) {
     if (now - (R.lastPing || 0) > 3000) { R.lastPing = now; send(R.s ? { t: 'ping' } : { t: 'join', name: me.name }); }
-    if (!R.s && now - R.since > 10000) return leaveTo('No room with that PIN was found.');
+    if (!R.s && now - R.since > 10000) return leaveTo(R.wifi ? 'That room did not answer. Is the host still on the game screen?' : 'No room with that PIN was found.');
     if (R.s && !R.s.players.some(p => p.id === me.id)) send({ t: 'join', name: me.name });
   }
   const lost = R.s && !R.host && now - R.heard > 9000;
@@ -3346,7 +3418,7 @@ function render() {
   ({ lobby: lobbyScreen, create: createScreen, answer: answerScreen, break: breakScreen, exam: examScreen, final: finalScreen })[s.phase]();
 }
 const isHost = () => !!R.host;
-const header = (title) => `<div class="bar"><span class="tag">${esc(R.pin)}</span><b>${esc(title)}</b><span id="clock" class="clock"></span></div>`;
+const header = (title) => `<div class="bar"><span class="tag">${R.wifi ? '📶 Wi-Fi' : esc(R.pin)}</span><b>${esc(title)}</b><span id="clock" class="clock"></span></div>`;
 const leaveRow = () => `<p class="center">${isHost() ? '<button class="link" data-act="closeRoom">close lobby</button>' : '<button class="link" data-act="leave">leave game</button>'}</p>`;
 const chips = () => R.s.players.map(p => `<span class="chip ${p.done ? 'done' : ''} ${p.online ? '' : 'off'}">${p.done ? '✔' : '✎'} ${esc(p.name)} ${p.progress && !p.done ? `<small>${esc(p.progress)}</small>` : ''}</span>`).join('');
 
@@ -3355,22 +3427,27 @@ const joinUrl = pin => `${location.href.split(/[?#]/)[0]}?room=${pin}`;
 function lobbyScreen() {
   const s = R.s;
   R.endAt = null;
+  const wifi = s.kind === 'wifi';
+  const invite = wifi
+    ? `<div class="card center"><h2>📶 Wi-Fi room</h2>
+        <p>Friends on this Wi-Fi press <b>Connect to lobby</b>, then <b>Wi-Fi rooms</b>. Keep this screen open.</p>
+        ${isHost() ? `<p class="muted" id="netcode">${R.net ? `Network code: ${esc(R.net)}` : 'Reading your network…'}</p>` : ''}</div>`
+    : `<div class="card center">
+        <p class="muted">🌍 Public room PIN:</p>
+        <div class="bigpin">${esc(s.pin)}</div>
+        <div id="qr"></div>
+        ${location.protocol === 'file:'
+          ? '<p class="warn">You opened this as a local file, so the QR code cannot work on other devices. Put the page on a web host or share the PIN.</p>'
+          : '<p><button class="link" data-act="copy">copy invite link</button></p>'}
+      </div>`;
   screen(`lobby|${s.pin}|${isHost()}`, `${logo(true)}
-    <div class="card center">
-      <p class="muted">${s.kind === 'wifi' ? '📶 Wi-Fi room. Friends on this network will see it under "Wi-Fi rooms". PIN:' : '🌍 Public room PIN:'}</p>
-      <div class="bigpin">${esc(s.pin)}</div>
-      ${s.kind === 'wifi' && isHost() ? `<p class="muted" id="netcode">${R.net ? `Network code: ${esc(R.net)}` : 'Reading your network…'}</p>` : ''}
-      <div id="qr"></div>
-      ${location.protocol === 'file:'
-        ? '<p class="warn">You opened this as a local file, so the QR code cannot work on other devices. Put the page on a web host (see notes) or share the PIN.</p>'
-        : `<p><button class="link" data-act="copy">copy invite link</button></p>`}
-    </div>
+    ${invite}
     <div class="card"><h2>Players <small id="count"></small></h2><ul id="players"></ul></div>
     <div class="card"><h2>Game settings</h2><div id="settings"></div></div>
     <div id="startbox" class="center"></div>
     ${leaveRow()}`, () => {
     R.settingsKey = '';
-    if (location.protocol !== 'file:') {
+    if (!wifi && location.protocol !== 'file:') {
       const qr = qrcode(0, 'M'); qr.addData(joinUrl(s.pin)); qr.make();
       $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
     }
