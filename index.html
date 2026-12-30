@@ -103,6 +103,10 @@ mark{background:var(--hi);padding:0 4px}
 #lost button{color:#fff}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01s!important;animation-delay:0s!important;transition:none!important}}
 .diag{white-space:pre-line;font-size:17px;overflow-wrap:anywhere}
+.choice.room{display:flex;justify-content:space-between;align-items:center;gap:10px}.choice.room em{opacity:1;font-style:normal;background:var(--hi);border:3px solid var(--ink);border-radius:var(--wob);padding:4px 14px;white-space:nowrap;box-shadow:3px 3px 0 var(--ink)}.choice:disabled{opacity:.5;cursor:default}
+.board.still{touch-action:auto;cursor:default}
+#sort li{display:flex;align-items:center;gap:8px;border:2px solid var(--ink);border-radius:var(--wob);padding:4px 12px;margin:6px 0;background:#fff}#sort li span{flex:1;overflow-wrap:anywhere}
+.exa .yes,.exa .no{color:var(--red);font-size:24px}
 
 </style>
 </head>
@@ -2623,6 +2627,8 @@ const TEMPLATES = {
   text: { name: 'Hidden word', icon: 'Aa', hint: 'e.g. What do I eat when nobody is watching?' },
   tf: { name: 'True or false', icon: '✓✗', hint: 'e.g. Did I once meet a penguin?' },
   choose: { name: 'Choose one', icon: '1234', hint: 'e.g. Which food would I never eat?' },
+  arrange: { name: 'Arrange', icon: '↕', hint: 'e.g. Can you order these from oldest to newest?' },
+  recognize: { name: 'Image recognition', icon: '🔍', hint: 'e.g. What is this?' },
 };
 const DEFAULT_SETTINGS = {
   maxPlayers: 8, createTime: 90, answerTime: 30, waitOwner: false, rounds: 1,
@@ -2638,6 +2644,20 @@ const str = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max
 const num = v => (typeof v === 'number' && Number.isFinite(v)) ? v : NaN;
 const letters = w => Array.from(w.normalize('NFC'));
 const sameWord = (a, b) => a.normalize('NFC').toLocaleLowerCase() === b.normalize('NFC').toLocaleLowerCase();
+/* forgiving comparison for typed names: ignores case, punctuation, "a/the", spaces and one typo in longer words */
+const plain = w => w.normalize('NFC').toLocaleLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim().replace(/^(a|an|the) /, '').replace(/ /g, '');
+function oneTypo(a, b) {
+  const x = Array.from(a), y = Array.from(b);
+  if (Math.abs(x.length - y.length) > 1) return false;
+  let i = 0;
+  while (i < x.length && x[i] === y[i]) i++;
+  const rest = (p, q) => x.slice(i + p).join('') === y.slice(i + q).join('');
+  return rest(1, 1) || rest(1, 0) || rest(0, 1);
+}
+const sameName = (given, right) => {
+  const a = plain(given), b = plain(right);
+  return !!a && (a === b || (Array.from(b).length >= 5 && oneTypo(a, b)));
+};
 const isQuestion = p => p.length >= 4 && /[?؟？]$/.test(p);
 
 function cleanSettings(s, prev = DEFAULT_SETTINGS) {
@@ -2664,7 +2684,7 @@ function newAssignment(allowed) {
     params.lo = rand(10) * (span >= 500 ? 100 : 10);
     params.hi = params.lo + span;
   }
-  if (template === 'image') params.seed = rid(8);
+  if (template === 'image' || template === 'recognize') params.seed = rid(8);
   return { template, params, q: null };
 }
 
@@ -2674,13 +2694,25 @@ function buildQuestion(assign, raw) {
   const prompt = str(raw?.prompt, 140);
   if (!isQuestion(prompt)) return 'Write a question that ends with a question mark (?)';
   const q = { template, prompt };
-  if (template === 'image') {
+  if (template === 'image' || template === 'recognize') {
     const url = String(raw.url || '');
     if (!/^https?:\/\/[^\s"'<>]+$/i.test(url) || url.length > 700) return 'That image link does not look right';
     const aspect = num(raw.aspect), c = raw.c || {};
     if (!(aspect > 0.05 && aspect < 10)) return 'Wait for the image to load';
-    if (!(c.x >= 0 && c.x <= 1 && c.y >= 0 && c.y <= 1 && c.r > 0)) return 'Drag on the image to draw your secret circle';
-    Object.assign(q, { url, aspect, c: { x: c.x, y: c.y, r: clamp(c.r, 0.03, 0.2) } });
+    if (!(c.x >= 0 && c.x <= 1 && c.y >= 0 && c.y <= 1 && c.r > 0)) return template === 'image' ? 'Drag on the image to draw your secret circle' : 'Drag on the image to circle the object';
+    Object.assign(q, { url, aspect, c: { x: c.x, y: c.y, r: clamp(c.r, 0.03, template === 'image' ? 0.2 : 0.35) } });
+    if (template === 'recognize') {
+      q.answers = str(raw.answer, 80).split(/[,;،]/).map(x => x.trim()).filter(x => plain(x)).slice(0, 5);
+      if (!q.answers.length) return 'Name the object you circled';
+    }
+  } else if (template === 'arrange') {
+    const items = (Array.isArray(raw.items) ? raw.items : []).map(o => str(o, 40)).filter(Boolean).slice(0, 8);
+    if (items.length < 3) return 'Write at least 3 things, in the correct order';
+    if (new Set(items.map(o => o.toLocaleLowerCase())).size !== items.length) return 'Each thing must be different';
+    /* scramble so that nothing starts in its right place: doing nothing earns nothing */
+    let order;
+    do order = shuffle([...items.keys()]); while (order.some((v, i) => v === i));
+    Object.assign(q, { items, order });
   } else if (template === 'number') {
     const value = num(raw.value);
     if (!Number.isInteger(value) || value < params.lo || value > params.hi) return `Pick a whole number from ${params.lo} to ${params.hi}`;
@@ -2711,6 +2743,8 @@ function publicQuestion(q) {
   if (q.template === 'number') return { ...base, lo: q.lo, hi: q.hi };
   if (q.template === 'text') return { ...base, mask: q.mask };
   if (q.template === 'choose') return { ...base, options: q.options, order: q.order };
+  if (q.template === 'arrange') return { ...base, items: q.order.map(i => q.items[i]) };
+  if (q.template === 'recognize') return { ...base, url: q.url, aspect: q.aspect, c: q.c };
   return base;
 }
 
@@ -2731,6 +2765,15 @@ function grade(q, a) {
   if (q.template === 'text') {
     const w = str(a, 40);
     return w ? { a: w, frac: sameWord(w, q.word) ? 1 : 0 } : none;
+  }
+  if (q.template === 'arrange') {
+    const sorted = l => JSON.stringify([...l].sort());
+    if (!Array.isArray(a) || a.length !== q.items.length || sorted(a.map(String)) !== sorted(q.items)) return none;
+    return { a: a.map(String), frac: a.filter((x, i) => x === q.items[i]).length / q.items.length };
+  }
+  if (q.template === 'recognize') {
+    const w = str(a, 40);
+    return w ? { a: w, frac: q.answers.some(x => sameName(w, x)) ? 1 : 0 } : none;
   }
   if (q.template === 'tf') return typeof a === 'boolean' ? { a, frac: a === q.value ? 1 : 0 } : none;
   if (q.template === 'choose') return [0, 1, 2, 3].includes(a) ? { a, frac: a === q.correct ? 1 : 0 } : none;
@@ -3194,10 +3237,15 @@ function connectScreen(tab, pin) {
         <button data-act="tab" data-tab="wifi" class="${tab === 'wifi' ? 'on' : ''}">📶 Wi-Fi rooms</button>
       </div>
       ${tab === 'pin'
-        ? `<label>Room PIN<input id="pin" class="pin" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(pin)}"></label>`
-        : `<div id="lan"><p class="muted">Looking around your network…</p></div><details><summary>Not seeing your room?</summary><p id="diag" class="diag"></p></details>`}
-      ${nameField()}
-      <button class="btn big blue" data-act="connect">Connect</button>
+        ? `<label>Room PIN<input id="pin" class="pin" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(pin)}"></label>
+           ${nameField()}
+           <button class="btn big blue" data-act="connect">Connect</button>`
+        : `<div id="lanwrap"><p><b>Step 1 of 2:</b> tap the room you want to join.</p><div id="lan"><p class="muted">Looking around your network…</p></div>
+             <details><summary>Not seeing your room?</summary><p id="diag" class="diag"></p></details></div>
+           <div id="joinstep" class="stack" hidden><p><b>Step 2 of 2:</b> write your name and press Connect.</p><h3 id="joining" dir="auto"></h3>
+             ${nameField()}
+             <button class="btn big blue wide" data-act="connect">Connect</button>
+             <button class="link" data-act="unpick">← choose another room</button></div>`}
       <button class="link" data-act="home">← back</button>
     </div>`);
   if (tab === 'wifi') browseLan();
@@ -3212,10 +3260,11 @@ async function browseLan() {
     if (lan !== mine || !box) return;
     for (const [pin, r] of mine.rooms) if (Date.now() - r.at > 8000) mine.rooms.delete(pin);
     const html = near().map(r =>
-      `<button class="choice ${mine.pick === r.pin ? 'on' : ''}" data-act="pickRoom" data-pin="${esc(r.pin)}"><b>${esc(r.host)}'s room</b><span>${r.n}/${r.max} players</span></button>`).join('')
+      `<button class="choice room" data-act="pickRoom" data-pin="${esc(r.pin)}" ${r.n >= r.max ? 'disabled' : ''}><span><b dir="auto">${esc(r.host)}'s room</b><span>${r.n}/${r.max} players</span></span><em>${r.n >= r.max ? 'Full' : 'Join →'}</em></button>`).join('')
       || `<p class="muted">${Date.now() - started > 12000 ? 'No rooms found yet. Both devices need the same Wi-Fi (and no VPN). The host should keep the game on screen.' : 'Looking around your network…'}</p>`;
     /* only touch the list when it changed, or a tap can land on a button being replaced */
     if (html !== mine.html) box.innerHTML = mine.html = html;
+    if (mine.pick && !mine.rooms.has(mine.pick)) { toast('That room is no longer open.'); actions.unpick(); }
     const rooms = [...mine.rooms.values()];
     $('#diag').textContent = [
       `Relays connected: ${mine.links.map(l => BROKERS[l.index].name).join(', ') || 'none yet'}`,
@@ -3262,7 +3311,17 @@ async function browseLan() {
     } catch {}
   });
 }
-actions.pickRoom = b => { lan.pick = b.dataset.pin; lan.draw(); };
+function joinStep(show) {
+  $('#lanwrap').hidden = show;
+  $('#joinstep').hidden = !show;
+}
+actions.pickRoom = b => {
+  lan.pick = b.dataset.pin;
+  $('#joining').textContent = `Joining ${lan.rooms.get(lan.pick).host}'s room`;
+  joinStep(true);
+  if (!$('#name').value) $('#name').focus();
+};
+actions.unpick = () => { lan.pick = null; joinStep(false); };
 
 actions.connect = async b => {
   const pin = $('#pin') ? $('#pin').value.trim().toUpperCase() : lan?.pick;
@@ -3430,7 +3489,7 @@ function lobbyScreen() {
   const wifi = s.kind === 'wifi';
   const invite = wifi
     ? `<div class="card center"><h2>📶 Wi-Fi room</h2>
-        <p>Friends on this Wi-Fi press <b>Connect to lobby</b>, then <b>Wi-Fi rooms</b>. Keep this screen open.</p>
+        <p><b>To join, friends on this Wi-Fi:</b><br>1. press <b>Connect to lobby</b><br>2. open <b>Wi-Fi rooms</b><br>3. tap <b>Join</b> on your room<br>Keep this screen open.</p>
         ${isHost() ? `<p class="muted" id="netcode">${R.net ? `Network code: ${esc(R.net)}` : 'Reading your network…'}</p>` : ''}</div>`
     : `<div class="card center">
         <p class="muted">🌍 Public room PIN:</p>
@@ -3508,7 +3567,7 @@ actions.copy = async () => {
 };
 
 /* image board: an <img> with a drawing layer on top, coordinates as fractions */
-const board = (url) => `<div class="board"><img alt="question picture" src="${esc(url)}" referrerpolicy="no-referrer"><svg></svg></div>`;
+const board = (url, still) => `<div class="board ${still ? 'still' : ''}"><img alt="question picture" src="${esc(url)}" referrerpolicy="no-referrer"><svg></svg></div>`;
 function drawMarks(root, aspect, marks) {
   const svg = root.querySelector('svg');
   svg.setAttribute('viewBox', `0 0 1000 ${1000 * aspect}`);
@@ -3529,7 +3588,7 @@ function createScreen() {
   screen(key, `${header(`Round ${+s.round}/${+s.settings.rounds} · write`)}
     <div class="card stack">
       <div class="stamp">${TEMPLATES[mine.template].icon} ${TEMPLATES[mine.template].name}</div>
-      <label>Your question (end it with ?)<input id="prompt" maxlength="140" dir="auto" placeholder="${esc(TEMPLATES[mine.template].hint)}"></label>
+      <label>Your question (end it with ?)<input id="prompt" maxlength="140" dir="auto" value="${mine.template === 'recognize' ? 'What is this?' : ''}" placeholder="${esc(TEMPLATES[mine.template].hint)}"></label>
       <div id="form"></div>
       <button class="btn big yellow" data-act="submitQ">Hand it in</button>
     </div>${leaveRow()}`, () => mountCreate(mine));
@@ -3539,19 +3598,22 @@ function createScreen() {
 function mountCreate({ template, params }) {
   const form = $('#form');
   const d = R.draft = { template };
-  if (template === 'image') {
+  if (template === 'image' || template === 'recognize') {
+    const spot = template === 'image';
+    const how = spot ? 'Press on the picture and drag to draw your secret circle.' : 'Press on an object and drag to circle it. Everyone will see the circle.';
     form.innerHTML = `${board(`https://picsum.photos/seed/${params.seed}/800/600`)}
-      <p class="muted" id="imsg">Press on the picture and drag to draw your secret circle.</p>
+      <p class="muted" id="imsg">${how}</p>
       <div class="inline"><button class="btn tiny" data-act="reroll">🎲 another picture</button></div>
-      <div class="inline"><input id="link" type="url" placeholder="or paste an image link (https://…)"><button class="btn tiny" data-act="useLink">use</button></div>`;
+      <div class="inline"><input id="link" type="url" placeholder="or paste an image link (https://…)"><button class="btn tiny" data-act="useLink">use</button></div>
+      ${spot ? '' : '<label>What is it? (the correct answer)<input id="answer" maxlength="80" dir="auto" autocomplete="off" placeholder="e.g. dog, puppy"></label><p class="muted">Separate other accepted answers with commas.</p>'}`;
     const box = form.querySelector('.board'), img = box.querySelector('img');
-    img.onload = () => { d.url = img.src; d.aspect = img.naturalHeight / img.naturalWidth; $('#imsg').textContent = 'Press on the picture and drag to draw your secret circle.'; drawMarks(box, d.aspect, []); };
+    img.onload = () => { d.url = img.src; d.aspect = img.naturalHeight / img.naturalWidth; $('#imsg').textContent = how; drawMarks(box, d.aspect, []); };
     img.onerror = () => { d.url = null; d.aspect = 0; d.c = null; $('#imsg').textContent = 'That picture would not load. Try another one.'; };
     let start = null;
     const move = e => {
       if (!start) return;
       const p = point(box, e);
-      d.c = { x: start.x, y: start.y, r: clamp(Math.hypot(p.x - start.x, (p.y - start.y) * d.aspect), 0.03, 0.2) };
+      d.c = { x: start.x, y: start.y, r: clamp(Math.hypot(p.x - start.x, (p.y - start.y) * d.aspect), 0.03, spot ? 0.2 : 0.35) };
       drawMarks(box, d.aspect, [{ ...d.c, cls: 'secret' }]);
     };
     box.onpointerdown = e => { if (!d.aspect) return; e.preventDefault(); box.setPointerCapture(e.pointerId); start = point(box, e); move(e); };
@@ -3561,12 +3623,23 @@ function mountCreate({ template, params }) {
     form.innerHTML = `<label>The correct number, from <b>${+params.lo}</b> to <b>${+params.hi}</b><input id="value" type="number" min="${+params.lo}" max="${+params.hi}" step="1" inputmode="numeric"></label>`;
   } else if (template === 'text') {
     form.innerHTML = `<label>The secret word (one word)<input id="word" maxlength="14" autocomplete="off" dir="auto"></label><p class="muted">Others will only see some of its letters.</p>`;
+  } else if (template === 'arrange') {
+    form.innerHTML = `<p class="muted">Write 3 to 8 things in the <b>correct order</b>, first one on top. Players get them scrambled.</p>
+      <div id="items">${[1, 2, 3, 4].map(itemInput).join('')}</div>
+      <div class="inline"><button class="btn tiny" data-act="addItem">+ add another</button></div>`;
   } else if (template === 'tf') {
     form.innerHTML = `<p>The correct answer is…</p><div class="inline"><button class="btn pick" data-act="pick" data-v="true">✔ True</button><button class="btn pick" data-act="pick" data-v="false">✘ False</button></div>`;
   } else {
     form.innerHTML = `<p class="muted">Write four answers and tick the one that is correct.</p>` + [0, 1, 2, 3].map(i => `<div class="inline"><input type="radio" name="correct" value="${i}" aria-label="answer ${i + 1} is correct"><input class="opt" maxlength="60" dir="auto" placeholder="answer ${i + 1}"></div>`).join('');
   }
 }
+const itemInput = n => `<div class="inline"><b>${n}.</b><input class="item" maxlength="40" dir="auto" aria-label="item ${n}"></div>`;
+actions.addItem = b => {
+  const n = app.querySelectorAll('.item').length + 1;
+  $('#items').insertAdjacentHTML('beforeend', itemInput(n));
+  if (n >= 8) b.disabled = true;
+  app.querySelectorAll('.item')[n - 1].focus();
+};
 actions.reroll = () => { R.draft.c = null; R.draft.aspect = 0; $('#form img').src = `https://picsum.photos/seed/${rid(8)}/800/600`; };
 actions.useLink = () => {
   const u = $('#link').value.trim();
@@ -3580,7 +3653,9 @@ actions.pick = b => {
 };
 function collectQ() {
   const d = R.draft, q = { prompt: str($('#prompt').value, 140) };
-  if (d.template === 'image') Object.assign(q, { url: d.url, aspect: d.aspect, c: d.c });
+  if (d.template === 'image' || d.template === 'recognize') Object.assign(q, { url: d.url, aspect: d.aspect, c: d.c });
+  if (d.template === 'recognize') q.answer = $('#answer').value;
+  if (d.template === 'arrange') q.items = [...app.querySelectorAll('.item')].map(x => x.value);
   if (d.template === 'number') q.value = $('#value').value === '' ? null : Number($('#value').value);
   if (d.template === 'text') q.word = $('#word').value;
   if (d.template === 'tf') q.value = d.value;
@@ -3641,18 +3716,37 @@ function mountAnswer(q) {
   } else if (q.template === 'text') {
     const dir = dirOf(q.mask.join(''));
     form.innerHTML = `<div class="mask" dir="${dir}">${q.mask.map(c => `<span>${c ? esc(c) : '&nbsp;'}</span>`).join('')}</div><input id="word" maxlength="40" autocomplete="off" dir="auto" placeholder="the whole word">`;
+  } else if (q.template === 'arrange') {
+    d.value = [...q.items];
+    form.innerHTML = '<p class="muted">Use the arrows to put them in order. Each one in the right place counts.</p><ol id="sort"></ol>';
+    drawSort();
+  } else if (q.template === 'recognize') {
+    form.innerHTML = `${board(q.url, true)}<input id="word" maxlength="40" autocomplete="off" dir="auto" placeholder="what is in the circle?">`;
+    drawMarks(form, q.aspect, [{ ...q.c, cls: 'secret' }]);
   } else if (q.template === 'tf') {
     form.innerHTML = `<div class="inline"><button class="btn big pick" data-act="pick" data-v="true">✔ True</button><button class="btn big pick" data-act="pick" data-v="false">✘ False</button></div>`;
   } else {
     form.innerHTML = q.order.map(i => `<button class="btn wide pick" data-act="pick" data-v="${+i}" dir="auto">${esc(q.options[i])}</button>`).join('');
   }
 }
+function drawSort() {
+  const list = R.draft.value;
+  $('#sort').innerHTML = list.map((item, i) => `<li><b>${i + 1}.</b><span dir="auto">${esc(item)}</span>
+    <button class="btn tiny" data-act="move" data-i="${i}" data-d="-1" aria-label="move up" ${i ? '' : 'disabled'}>▲</button>
+    <button class="btn tiny" data-act="move" data-i="${i}" data-d="1" aria-label="move down" ${i < list.length - 1 ? '' : 'disabled'}>▼</button></li>`).join('');
+}
+actions.move = b => {
+  const list = R.draft.value, i = +b.dataset.i, j = i + +b.dataset.d;
+  [list[i], list[j]] = [list[j], list[i]];
+  drawSort();
+  app.querySelector(`[data-act=move][data-i="${j}"][data-d="${b.dataset.d}"]:not(:disabled)`)?.focus();
+};
 function submitA(timeUp) {
   const a = R.you.answer, d = R.draft;
   if (!a || R.s.phase !== 'answer' || a.q.id !== d.q.id) return;
   let v = d.value;
   if (d.q.template === 'number') v = $('#value').value === '' ? null : Number($('#value').value);
-  if (d.q.template === 'text') v = str($('#word').value, 40) || null;
+  if (d.q.template === 'text' || d.q.template === 'recognize') v = str($('#word').value, 40) || null;
   if (!timeUp) {
     if (v === null) return toast('Give an answer first');
     if (d.q.template === 'number' && (v < d.q.lo || v > d.q.hi)) return toast(`Stay between ${d.q.lo} and ${d.q.hi}`);
@@ -3694,11 +3788,14 @@ function answerText(q, a) {
   if (q.template === 'tf') return a ? 'True' : 'False';
   if (q.template === 'choose') return q.options[a];
   if (q.template === 'image') return '(marked on the picture)';
+  if (q.template === 'arrange') return a.join(' → ');
   return String(a);
 }
 function correctText(q) {
   if (q.template === 'image') return 'inside the red circle';
   if (q.template === 'text') return q.word;
+  if (q.template === 'recognize') return q.answers[0];
+  if (q.template === 'arrange') return q.items.join(' → ');
   return answerText(q, q.template === 'choose' ? q.correct : q.value);
 }
 const redMark = f => `<svg class="mark" viewBox="0 0 50 50">${f >= .99 || (f >= .7) ? '<path pathLength="1" d="M7 27 C12 30 16 36 19 42 C25 27 33 15 46 6"/>'
@@ -3711,8 +3808,10 @@ function sheetHtml(sh) {
     <div class="paperhead"><span>Name: <u class="ink" dir="auto">${esc(sh.name)}</u></span><span>Quitet final exam</span></div>
     ${sh.rows.map((r, i) => `<div class="exrow" style="--d:${0.6 + i * ROW_MS / 1000}s">
       <div class="exq"><b>${i + 1}.</b> <span dir="auto">${esc(r.q.prompt)}</span> <small>(by ${esc(r.by)})</small></div>
-      <div class="exa"><span class="ink written" dir="auto">${esc(answerText(r.q, r.a))}</span></div>
-      ${r.q.template === 'image' ? board(r.q.url) : ''}
+      <div class="exa">${r.q.template === 'arrange' && r.a
+        ? `<ol class="written">${r.a.map((x, n) => `<li><span class="ink" dir="auto">${n + 1}. ${esc(x)}</span> <b class="${x === r.q.items[n] ? 'yes' : 'no'}">${x === r.q.items[n] ? '✓' : '✗'}</b></li>`).join('')}</ol>`
+        : `<span class="ink written" dir="auto">${esc(answerText(r.q, r.a))}</span>`}</div>
+      ${r.q.template === 'image' || r.q.template === 'recognize' ? board(r.q.url, true) : ''}
       ${r.frac < .99 && r.q.template !== 'image' ? `<div class="fix" dir="auto">answer: ${esc(correctText(r.q))}</div>` : ''}
       <div class="verdict">${redMark(r.frac)}<span>+${+r.points}</span></div>
     </div>`).join('')}
@@ -3731,7 +3830,7 @@ function examScreen() {
       : '<span class="muted">The teacher is grading…</span>'}</div>`, () => {
     app.querySelectorAll('.exrow').forEach((row, n) => {
       const r = sh.rows[n], box = row.querySelector('.board');
-      if (box) drawMarks(box, r.q.aspect, [{ ...r.q.c, cls: 'secret' }, ...(r.a ? [{ ...r.a, cls: 'mine' }] : [])]);
+      if (box) drawMarks(box, r.q.aspect, [{ ...r.q.c, cls: 'secret' }, ...(r.q.template === 'image' && r.a ? [{ ...r.a, cls: 'mine' }] : [])]);
     });
   });
   if (fresh) {
@@ -3763,6 +3862,19 @@ function finalScreen() {
 actions.again = () => R.host?.again();
 
 /* ----- boot ----- */
+/* a tab opened or duplicated from another one copies its saved identity: get a fresh one,
+   or the host would mistake the new player for itself */
+try {
+  const tabs = new BroadcastChannel('quitet-tabs'), born = Date.now();
+  tabs.onmessage = ({ data }) => {
+    if (data?.ask === me.id) tabs.postMessage({ taken: me.id });
+    else if (data?.taken === me.id && !R && Date.now() - born < 3000) {
+      me.id = rid(12); store.set('id', me.id); store.set('room', null);
+      if (screenKey === 'home') { screenKey = ''; home(); }
+    }
+  };
+  tabs.postMessage({ ask: me.id });
+} catch {}
 addEventListener('pagehide', () => { if (R && !R.host) send({ t: 'leave' }); });
 addEventListener('pageshow', e => { if (e.persisted && R && !R.host) send({ t: 'join', name: me.name }); });
 const invited = new URLSearchParams(location.search).get('room');
