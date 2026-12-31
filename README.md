@@ -1,5 +1,7 @@
 # Quizet
 
+<img width="1108" height="312" alt="image" src="https://github.com/user-attachments/assets/34b2e007-8122-47f8-80cb-6ce5d3385565" />
+
 ## What is Quizet?
 Quizet is a group game like Kahoot (where you answer questions to get points),
 but instead of needing to find a pre-made quiz,
