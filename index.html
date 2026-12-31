@@ -3379,7 +3379,7 @@ function home() {
   leaveCleanup();
   const saved = store.get('room');
   screen('home', `${logo()}
-    <p class="sub">write the exam. make your friends sit it. watch the red pen fly.</p>
+    <p class="sub">make your friends sit thourgh an exam you made.</p>
     <div class="card stack center">
       ${saved ? `<button class="btn yellow" data-act="resume">${saved.spectator ? `Back to watching ${saved.wifi ? 'the Wi-Fi room' : `room ${esc(saved.pin)}`}` : `Back to your ${saved.wifi ? 'Wi-Fi room' : `room ${esc(saved.pin)}`}`}</button>` : ''}
       <div class="withhelp"><button class="btn big" data-act="goCreate">Create a lobby</button>${help('makeLobby')}</div>
