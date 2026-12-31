@@ -125,6 +125,12 @@ main{padding-bottom:90px}
 .now{background:#ffe56699;border:2px dashed var(--ink);border-radius:var(--wob);padding:10px 16px;margin:8px 0}
 .doodle svg{width:80px;height:52px;fill:none;stroke:var(--ink);stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.winner .doodle svg{stroke:var(--red)}
 
+.caption{position:fixed;left:0;right:0;bottom:0;z-index:11;display:flex;align-items:center;justify-content:center;gap:14px;padding:8px 14px;background:#22252ee6;color:#fff;font-size:clamp(17px,2.6vh,26px);text-align:center;overflow-wrap:anywhere}
+.caption #qr{flex:none}.caption #qr svg{display:block;width:clamp(72px,13vh,120px);height:auto;border:0;border-radius:4px}
+.capin{font-size:1.5em;letter-spacing:3px;color:var(--hi);white-space:nowrap}
+main:has(.caption){padding-bottom:calc(var(--caption,0px) + 80px)}
+body:has(.caption) #howto,body:has(.caption) #toasts{bottom:calc(var(--caption,0px) + 8px)}
+
 </style>
 </head>
 <body>
@@ -2842,7 +2848,7 @@ const HELP = {
   maxRerolls: ['Question rerolls', 'How many times a player can get a different question type while writing. 0 means no rerolls. "No limit" means they can reroll as much as they want.'],
   reroll: ['Reroll question type', 'Gives you a different question type and clears what you typed. Your reroll count is limited by the host setting.'],
   editQ: ['Edit your question', 'Opens your handed-in question so you can change it. Only available before the answering step starts.'],
-  watch: ['Watch game', 'Opens a spectator screen. You can see the lobby, player progress, exam papers and results, but you cannot play.'],
+  watch: ['Spectator link', 'A link to a watch-only screen, for a TV or projector. Open it on another device or tab. It shows the players, progress, exam papers and results.'],
   start: ['Start game', 'Begins round 1. Needs at least 3 connected players.'],
   leave: ['Leave or close', 'Leave game removes only you. Close lobby (host) ends the room for everyone. To keep it going, make someone else the host first.'],
   writeStep: ['Writing a question', 'Write one question of the type shown and set its correct answer. The others will answer it. You earn points when they get it right.'],
@@ -2943,7 +2949,7 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- the host runs the game; everyone else just shows what it sends ---------- */
-const GRACE = 2500, OFFLINE_AFTER = 12000, BREAK_SHORT = 3500, BREAK_SCORES = 9000;
+const GRACE = 2500, OFFLINE_AFTER = 12000, BREAK_SHORT = 6000, BREAK_SCORES = 9000;
 const ROW_MS = window.QUIZET_ROW_MS || 1500;
 
 function createHost(link, G, hooks) {
@@ -2982,7 +2988,7 @@ function createHost(link, G, hooks) {
     const y = {};
     if (G.phase === 'create' && G.create[pid]) {
       const c = G.create[pid];
-      y.create = { template: c.template, params: c.params, done: !!c.q, rerolls: c.rerolls || 0, maxRerolls: G.settings.maxRerolls };
+      y.create = { template: c.template, params: c.params, done: !!c.q, rerolls: c.rerolls || 0, maxRerolls: G.settings.maxRerolls, prefill: c.prev ? c.raw : null };
     }
     if (G.phase === 'answer') {
       const a = G.answer[pid];
@@ -2995,11 +3001,14 @@ function createHost(link, G, hooks) {
         };
       }
     }
+    if (G.phase === 'break' && canReopen(pid)) y.canEdit = true;
     if (G.xfer?.to === pid) y.xfer = true;
     const sp = (G.spectators || []).find(x => x.id === pid);
     if (sp) y.role = 'spectator';
     return y;
   }
+  /* between "all handed in" and answering, a question can still be reopened if writing time is left */
+  const canReopen = pid => G.next === 'answer' && !!G.create[pid]?.q && (!G.createEnds || now() < G.createEnds);
   function sendTo(pid, s = view()) { to(pid, { t: 's', epoch: G.epoch, seq: ++G.seq, s, you: privateView(pid), rev: G.rev }); }
   function broadcast() {
     if (stopped) return;
@@ -3022,8 +3031,11 @@ function createHost(link, G, hooks) {
     G.create = {}; G.answer = {};
     present().forEach(p => G.create[p.id] = newAssignment(G.settings.templates));
     if (G.settings.createTime) G.deadline = now() + G.settings.createTime * 1000;
+    G.createEnds = G.deadline;
   }
   function takeBreak(next, ms) {
+    /* anyone still editing keeps the version they had handed in */
+    if (next === 'answer') Object.values(G.create).forEach(c => { c.q = c.q || c.prev || null; c.prev = null; });
     setPhase('break'); G.next = next; G.deadline = after(ms);
     if (next !== 'answer') G.players.forEach(p => p.shown = p.score);
   }
@@ -3137,7 +3149,7 @@ function createHost(link, G, hooks) {
     if (G.phase === 'create') {
       const everyone = online().every(p => !G.create[p.id] || G.create[p.id].q);
       if (everyone || (G.deadline && t > G.deadline + GRACE)) {
-        if (present().some(p => G.create[p.id]?.q)) takeBreak('answer', BREAK_SHORT); else endRound();
+        if (present().some(p => G.create[p.id]?.q || G.create[p.id]?.prev)) takeBreak('answer', BREAK_SHORT); else endRound();
       }
     } else if (G.phase === 'answer') {
       for (const [pid, a] of Object.entries(G.answer)) if (a.i < a.queue.length && a.deadline && t > a.deadline + GRACE) record(pid, null);
@@ -3172,7 +3184,7 @@ function createHost(link, G, hooks) {
       G.spectators = G.spectators || [];
       let sp = G.spectators.find(x => x.id === id);
       if (!sp) { sp = { id, name: str(m.name, 16) || 'Spectator', online: true, left: false, seen: now() }; G.spectators.push(sp); }
-      sp.seen = now(); sp.online = true; sp.left = false; sp.name = str(m.name, 16) || sp.name;
+      sp.seen = now(); sp.online = true; sp.left = false;
       changed(); broadcast();
       if (G.phase === 'exam' || G.phase === 'final') sendExam(id);
       return;
@@ -3217,7 +3229,7 @@ function createHost(link, G, hooks) {
       const q = buildQuestion(c, m.q);
       if (typeof q === 'string') return;
       q.id = `r${G.round}-${id}`; q.author = id;
-      c.q = q; G.questions[q.id] = q;
+      c.q = q; c.prev = null; c.raw = { ...m.q, template: c.template }; G.questions[q.id] = q;
       changed();
     } else if (m.t === 'reroll' && G.phase === 'create' && m.round === G.round) {
       const c = G.create[id];
@@ -3228,11 +3240,11 @@ function createHost(link, G, hooks) {
       next.rerolls = (c.rerolls || 0) + 1;
       G.create[id] = next;
       changed(); broadcast();
-    } else if (m.t === 'unsubmit' && G.phase === 'create' && m.round === G.round) {
+    } else if (m.t === 'unsubmit' && m.round === G.round && (G.phase === 'create' || (G.phase === 'break' && canReopen(id)))) {
       const c = G.create[id];
       if (!c || !c.q) return;
-      c.q = null;
-      delete G.questions[`r${G.round}-${id}`];
+      if (G.phase === 'break') { setPhase('create'); G.deadline = G.createEnds; }
+      c.prev = c.q; c.q = null;
       changed(); broadcast();
     } else if (m.t === 'answer' && G.phase === 'answer') {
       const a = G.answer[id];
@@ -3298,6 +3310,7 @@ function packTimes(G) {
   const t = Date.now();
   return {
     deadline: G.deadline ? G.deadline - t : null,
+    createEnds: G.createEnds ? G.createEnds - t : null,
     answers: Object.fromEntries(Object.entries(G.answer || {}).map(([k, a]) => [k, { deadline: a.deadline ? a.deadline - t : null, age: a.start ? t - a.start : 0 }])),
     seen: Object.fromEntries(G.players.map(p => [p.id, t - p.seen])),
   };
@@ -3305,6 +3318,8 @@ function packTimes(G) {
 function unpackTimes(G, packed) {
   const t = Date.now();
   G.deadline = packed.deadline === null ? null : t + packed.deadline;
+  G.createEnds = packed.createEnds == null ? null : t + packed.createEnds;
+  (G.spectators || []).forEach(p => p.seen = t);
   for (const [k, v] of Object.entries(packed.answers)) if (G.answer[k]) {
     G.answer[k].deadline = v.deadline === null ? null : t + v.deadline;
     G.answer[k].start = t - v.age;
@@ -3346,6 +3361,7 @@ function screen(key, html, mount) {
   screenKey = key;
   app.innerHTML = html;
   mount?.();
+  fitCaption();
   window.scrollTo(0, 0);
   const now = document.querySelector('.tutorial .now');
   if (now) now.innerHTML = `<b>Right now:</b> ${esc(nowText())}`;
@@ -3363,9 +3379,9 @@ function home() {
   leaveCleanup();
   const saved = store.get('room');
   screen('home', `${logo()}
-    <p class="sub">write a sneaky question. answer everyone else's. get graded.</p>
+    <p class="sub">write the exam. make your friends sit it. watch the red pen fly.</p>
     <div class="card stack center">
-      ${saved ? `<button class="btn yellow" data-act="resume">${saved.spectator ? `Back to watching room ${esc(saved.pin)}` : `Back to your ${saved.wifi ? 'Wi-Fi room' : `room ${esc(saved.pin)}`}`}</button>` : ''}
+      ${saved ? `<button class="btn yellow" data-act="resume">${saved.spectator ? `Back to watching ${saved.wifi ? 'the Wi-Fi room' : `room ${esc(saved.pin)}`}` : `Back to your ${saved.wifi ? 'Wi-Fi room' : `room ${esc(saved.pin)}`}`}</button>` : ''}
       <div class="withhelp"><button class="btn big" data-act="goCreate">Create a lobby</button>${help('makeLobby')}</div>
       <div class="withhelp"><button class="btn big blue" data-act="goConnect">Connect to lobby</button>${help('connect')}</div>
     </div>
@@ -3440,14 +3456,12 @@ function connectScreen(tab, pin) {
       ${tab === 'pin'
         ? `${field('pin', 'Room PIN', 'pin', `<input id="pin" class="pin" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(pin)}">`)}
            ${nameField()}
-           <div class="withhelp"><button class="btn big blue" data-act="connect">Connect</button>${help('connectBtn')}</div>
-           <p class="center"><button class="link" data-act="watch">Just watching? Open the spectator screen ${help('watch')}</button></p>`
+           <div class="withhelp"><button class="btn big blue" data-act="connect">Connect</button>${help('connectBtn')}</div>`
         : `<div id="lanwrap"><p><b>Step 1 of 2:</b> tap the room you want to join. ${help('roomList')}</p><div id="lan"><p class="muted">Looking around your network…</p></div>
              <details><summary>Not seeing your room?</summary><p id="diag" class="diag"></p></details></div>
            <div id="joinstep" class="stack" hidden><p><b>Step 2 of 2:</b> write your name and press Connect.</p><h3 id="joining" dir="auto"></h3>
              ${nameField()}
              <div class="withhelp"><button class="btn big blue wide" data-act="connect">Connect</button>${help('connectBtn')}</div>
-             <p class="center"><button class="link" data-act="watch">Just watching? Open the spectator screen ${help('watch')}</button></p>
              <button class="link" data-act="unpick">← choose another room</button></div>`}
       <button class="link" data-act="home">← back</button>
     </div>`);
@@ -3535,18 +3549,6 @@ actions.connect = async b => {
   catch { toast('Could not reach the relay server for that room.'); b.disabled = false; b.textContent = 'Connect'; }
 };
 
-actions.watch = async b => {
-  const pin = $('#pin') ? $('#pin').value.trim().toUpperCase() : lan?.pick;
-  if (!pin || !/^[A-HJ-NP-Z2-9]{5}$/.test(pin)) return toast($('#pin') ? 'The PIN is 5 letters and numbers' : 'Pick a room from the list');
-  const name = str($('#name')?.value, 16);
-  if (name) { me.name = name; store.set('name', name); }
-  const label = b.textContent;
-  b.disabled = true; b.textContent = 'Connecting…';
-  try { await watch(pin, !$('#pin')); }
-  catch { toast('Could not reach the relay server for that room.'); b.disabled = false; b.textContent = label; }
-};
-
-/* ----- room plumbing ----- */
 function enterRoom(link, pin, wifi = false, spectator = false) {
   stopLan();
   R = { link, pin, wifi, spectator, host: null, s: null, you: {}, epoch: 0, seq: 0, rev: -1, exam: null, heard: Date.now(), since: Date.now(), pending: null, endAt: null, timer: 0 };
@@ -3572,7 +3574,7 @@ async function watch(pin, wifi = false) {
   const link = await openBroker(brokerOfPin(pin));
   await enterRoom(link, pin, wifi, true);
   screenKey = '';
-  screen('joining', `${logo(true)}<div class="card center"><p>Opening spectator screen for room <b>${esc(pin)}</b>…</p><button class="link" data-act="leave">cancel</button></div>`);
+  screen('joining', `${logo(true)}<div class="card center"><p>Opening the spectator screen…</p><button class="link" data-act="leave">cancel</button></div>`);
   send({ t: 'watch', name: me.name || 'Spectator' });
 }
 function send(msg) {
@@ -3597,6 +3599,7 @@ function leaveCleanup() {
   R = null;
 }
 function leaveTo(message) {
+  if (R?.spectator) history.replaceState(null, '', location.pathname); /* so a reload does not start watching again */
   store.set('room', null); leaveCleanup(); screenKey = ''; home();
   if (message) toast(message);
 }
@@ -3656,9 +3659,7 @@ function receive(m) {
   if (R.host && m.epoch > R.host.G.epoch && m.s.hostId !== me.id) { /* hand-over confirmed */
     R.host.stop(); R.host = null; store.set('room', { pin: R.pin, wifi: R.wifi }); toast('Host passed on.');
   }
-  if (R.s && (R.s.phase !== m.s.phase || R.s.round !== m.s.round)) {
-    R.draftPrefill = null; R.lastSubmitted = null; R.timedOut = null;
-  }
+  if (R.s && (R.s.phase !== m.s.phase || R.s.round !== m.s.round)) R.timedOut = null;
   R.epoch = m.epoch; R.seq = m.seq; R.s = m.s; R.you = m.you || {}; R.heard = Date.now();
   if ((m.s.phase === 'exam' || m.s.phase === 'final') && R.rev !== m.rev) send({ t: 'need' });
   if (R.you.xfer && !R.asking) {
@@ -3674,7 +3675,7 @@ function clientTick() {
   const now = Date.now();
   if (!R.host) {
     if (R.spectator || R.you.role === 'spectator') {
-      if (now - (R.lastPing || 0) > 3000) { R.lastPing = now; send({ t: 'ping' }); }
+      if (now - (R.lastPing || 0) > 3000) { R.lastPing = now; send({ t: 'watch', name: me.name || 'Spectator' }); }
       if (!R.s && now - R.since > 10000) return leaveTo('No room with that PIN was found.');
     } else {
       if (now - (R.lastPing || 0) > 3000) { R.lastPing = now; send(R.s ? { t: 'ping' } : { t: 'join', name: me.name }); }
@@ -3768,6 +3769,13 @@ function lobbyScreen() {
     : '<p class="muted">Waiting for the host to start…</p>';
 }
 
+/* keep the How to play button and messages clear of the subtitle strip */
+function fitCaption() {
+  const c = app.querySelector('.caption');
+  document.documentElement.style.setProperty('--caption', c ? `${c.offsetHeight}px` : '0px');
+}
+addEventListener('resize', fitCaption);
+
 /* spectator screen: watch only, never play */
 function spectatorScreen() {
   const s = R.s;
@@ -3776,26 +3784,26 @@ function spectatorScreen() {
   if (s.phase === 'lobby') {
     const wifi = s.kind === 'wifi';
     const hostName = s.players.find(p => p.id === s.hostId)?.name || 'the host';
-    screen(`watch-lobby|${s.pin}|${s.players.length}|${s.spectators?.length || 0}`, `${logo(true)}
-      <div class="card center"><h2>Quizet · spectator screen ${help('watch')}</h2>
-        ${wifi
-          ? `<p><b>To join this game on this Wi-Fi:</b><br>1. press <b>Connect to lobby</b><br>2. open <b>Wi-Fi rooms</b><br>3. tap <b>Join</b> on ${esc(hostName)}'s room</p>`
-          : `<p><b>To join this game:</b> open Quizet and enter this PIN, or scan the QR code.</p>
-             <div class="bigpin">${esc(s.pin)}</div>
-             ${location.protocol === 'file:' ? '' : '<div id="qr"></div>'}`}
-        <p class="muted">You are watching. ${s.settings.rounds} round${s.settings.rounds === 1 ? '' : 's'} · ${s.settings.maxPlayers} max players</p>
-      </div>
-      <div class="card"><h2>Players <small>${s.players.length}/${+s.settings.maxPlayers}</small></h2><ul class="playergrid" id="watchplayers"></ul>
-        ${s.spectators?.length ? `<p class="muted center">${s.spectators.length} spectator${s.spectators.length === 1 ? '' : 's'} watching</p>` : ''}</div>
-      <div class="card center"><p class="muted">Waiting for the host to start…</p></div>
-      ${leaveRow()}`, () => {
-      if (!wifi && location.protocol !== 'file:') {
+    const site = location.protocol === 'file:' ? 'Quizet' : esc(location.host + location.pathname.replace(/index\.html$/, ''));
+    screen(`watch-lobby|${s.pin}|${hostName}`, `${logo()}
+      <div class="card"><h2>Players <small id="count"></small></h2><ul class="playergrid" id="watchplayers"></ul>
+        <p class="muted center">Waiting for the host to start…</p></div>
+      ${leaveRow()}
+      <div class="caption">
+        ${!wifi && location.protocol !== 'file:' ? '<div id="qr"></div>' : ''}
+        <p>${wifi
+          ? `On this Wi-Fi: open <b>${site}</b> → Connect to lobby → Wi-Fi rooms → <b>Join</b> ${esc(hostName)}'s room`
+          : `Join at <b>${site}</b> → Connect to lobby → PIN <b class="capin">${esc(s.pin)}</b>`}</p>
+      </div>`, () => {
+      if ($('#qr')) {
         const qr = qrcode(0, 'M'); qr.addData(joinUrl(s.pin)); qr.make();
         $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
       }
     });
+    $('#count').textContent = `${s.players.length}/${+s.settings.maxPlayers}`;
     $('#watchplayers').innerHTML = s.players.map(p => `<li class="${p.online ? '' : 'off'}"><span dir="auto">${esc(p.name)}${p.id === s.hostId ? ' <mark>host</mark>' : ''}</span></li>`).join('')
       || '<li class="off">Nobody yet</li>';
+    fitCaption();
     return;
   }
   if (s.phase === 'break' && s.next !== 'answer') {
@@ -3827,7 +3835,6 @@ function settingsHtml(c, ro) {
   const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
   const time = o => o ? `${o} seconds` : 'no limit';
   const chk = (id, label, on) => `<div class="row">${name(id, label)}<input type="checkbox" id="${id}" ${on ? 'checked' : ''} ${d}></div>`;
-  const rerollVal = c.maxRerolls === 'unlimited' ? 'unlimited' : String(c.maxRerolls ?? 0);
   return `
     ${sel('maxPlayers', 'Max players', range(3, 10), c.maxPlayers, String)}
     ${sel('createTime', 'Time to create a question', CREATE_TIMES, c.createTime, time)}
@@ -3839,7 +3846,7 @@ function settingsHtml(c, ro) {
       <p>Templates that can appear ${help('templates')}</p>
       <div class="checks">${Object.entries(TEMPLATES).map(([k, t]) => `<div class="check"><input type="checkbox" class="tpl" id="tpl-${k}" value="${k}" ${c.templates.includes(k) ? 'checked' : ''} ${d}><label for="tpl-${k}">${t.name}</label>${help(`tpl:${k}:all`)}</div>`).join('')}</div>
       ${sel('maxAnswers', 'Max questions to answer per round', range(0, 9), c.maxAnswers, o => o || 'all')}
-      ${sel('maxRerolls', 'Max question rerolls', [0,1,2,3,5,10,'unlimited'], rerollVal, o => o === 'unlimited' ? 'no limit' : String(o))}
+      ${sel('maxRerolls', 'Max question rerolls', [0, 1, 2, 3, 5, 10, 'unlimited'], c.maxRerolls, o => o === 'unlimited' ? 'no limit' : String(o))}
       ${chk('creatorVisible', 'Show who wrote each question', c.creatorVisible)}
     </details>`;
 }
@@ -3890,7 +3897,7 @@ function createScreen() {
   const used = mine.rerolls || 0;
   const left = max === 'unlimited' ? '∞' : Math.max(0, max - used);
   const canReroll = R.s.settings.templates.length > 1 && (max === 'unlimited' || used < max);
-  const prefill = R.draftPrefill?.template === mine.template ? R.draftPrefill : null;
+  const prefill = mine.prefill || null;
   const rerollBtn = `<div class="withhelp"><button class="btn tiny" data-act="rerollType" ${canReroll ? '' : 'disabled'}>reroll question type (${esc(String(left))} left)</button>${help('reroll')}</div>`;
   screen(key, `${header(`Round ${+s.round}/${+s.settings.rounds} · write`, 'writeStep')}
     <div class="card stack">
@@ -3900,7 +3907,7 @@ function createScreen() {
       <div class="withhelp"><button class="btn big yellow" data-act="submitQ">Hand it in</button>${help('handIn')}</div>
     </div>${leaveRow()}`, () => {
     mountCreate(mine);
-    if (prefill) { prefillCreate(prefill); R.draftPrefill = null; }
+    if (prefill) prefillCreate(prefill);
   });
   setClock(s.remain);
   R.onTimeUp = () => submitQ(true);
@@ -3983,17 +3990,16 @@ function submitQ(timeUp) {
   q.prompt = normalizePrompt(q.prompt);
   const check = buildQuestion({ template: mine.template, params: mine.params }, q);
   if (typeof check === 'string') return toast(timeUp ? 'Time is up!' : check);
-  const round = R.s.round, msg = { t: 'create', round, q: check };
+  const round = R.s.round, msg = { t: 'create', round, q };
   R.pending = { msg, at: Date.now(), done: () => R.s.phase !== 'create' || R.s.round !== round || R.you.create?.done };
-  R.lastSubmitted = check;
   send(msg);
 }
 actions.submitQ = () => submitQ(false);
 
 function editSubmittedQ() {
   const mine = R.you.create;
-  if (!mine?.done || R.s.phase !== 'create') return;
-  R.draftPrefill = R.lastSubmitted || null;
+  if (!(mine?.done && R.s.phase === 'create') && !R.you.canEdit) return;
+  R.pending = null; /* or the version being replaced could be re-sent */
   send({ t: 'unsubmit', round: R.s.round });
 }
 actions.editQ = () => editSubmittedQ();
@@ -4004,7 +4010,6 @@ actions.rerollType = () => {
   if (R.s.settings.templates.length < 2) return toast('Only one question type is enabled');
   const max = mine.maxRerolls ?? R.s.settings.maxRerolls;
   if (max !== 'unlimited' && (mine.rerolls || 0) >= max) return toast('No rerolls left');
-  R.draftPrefill = null; R.lastSubmitted = null;
   send({ t: 'reroll', round: R.s.round });
 };
 
@@ -4025,7 +4030,7 @@ function prefillCreate(q) {
       img.src = q.url;
       if (img.complete && img.naturalWidth) img.onload();
     }
-    if (q.template === 'recognize' && $('#answer')) $('#answer').value = q.answers?.[0] || '';
+    if (q.template === 'recognize' && $('#answer')) $('#answer').value = q.answer || '';
   } else if (q.template === 'number' && $('#value')) $('#value').value = q.value;
   else if (q.template === 'text' && $('#word')) $('#word').value = q.word;
   else if (q.template === 'arrange' && q.items) {
@@ -4134,6 +4139,9 @@ function breakScreen() {
       ${scores ? '<ol id="board" class="scores"></ol>' : '<p>Sharpen your pencils. Answering starts next.</p>'}
       <div id="go"></div>
     </div>${leaveRow()}`);
+  let edit = $('#editbox');
+  if (!edit) { $('#go').insertAdjacentHTML('beforebegin', '<div id="editbox"></div>'); edit = $('#editbox'); }
+  edit.innerHTML = R.you.canEdit ? `<button class="btn" data-act="editQ">Edit my question</button>${help('editQ')}` : '';
   if (scores) $('#board').innerHTML = [...s.players].sort((a, b) => b.score - a.score).map(p => `<li><b dir="auto">${esc(p.name)}</b><span>${+p.score}</span></li>`).join('');
   const label = { answer: 'Start answering', create: 'Next round', exam: 'Grade the exams' }[s.next];
   $('#go').innerHTML = s.settings.waitOwner
@@ -4244,7 +4252,7 @@ addEventListener('pageshow', e => {
 const params = new URLSearchParams(location.search);
 const watching = params.get('watch');
 const invited = params.get('room');
-if (watching && /^[A-HJ-NP-Z2-9]{5}$/i.test(watching)) watch(watching.toUpperCase());
+if (watching && /^[A-HJ-NP-Z2-9]{5}$/i.test(watching)) { me.id = rid(12); watch(watching.toUpperCase()); }
 else if (invited && store.get('room')?.pin !== invited.toUpperCase()) connectScreen('pin', invited.toUpperCase().slice(0, 5));
 else home();
 
